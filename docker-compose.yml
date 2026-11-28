@@ -1,8 +1,6 @@
-version: '3.9'
-
 services:
   postgres:
-    image: postgres:15-alpine
+    image: pgvector/pgvector:pg15
     environment:
       POSTGRES_DB: chatdb
       POSTGRES_USER: chat
@@ -11,20 +9,22 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./server/src/db/migrations:/docker-entrypoint-initdb.d
     ports:
-      - "5433:5432"
+      - "5434:5432"
 
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "6380:6379"
 
   server:
-    build: ./server
+    build: .
     ports:
-      - "3000:3000"
+      - "3001:3000"
     environment:
       DATABASE_URL: postgres://chat:chatpass@postgres:5432/chatdb
       REDIS_URL: redis://redis:6379
+      RAG_SERVICE_URL: http://host.docker.internal:8000
+      RAG_INTERNAL_SERVICE_TOKEN: ${RAG_INTERNAL_SERVICE_TOKEN}
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET}
       JWT_SECRET: ${JWT_SECRET}

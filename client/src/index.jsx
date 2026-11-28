@@ -6,6 +6,12 @@ import { render, Box, Text, useInput, useApp } from 'ink';
 import { clearToken, getToken, startAuthFlow } from './services/auth.js';
 import { connectSocket } from './services/socket.js';
 
+import { detectRepository } from './rag-functions/repository.js';
+import {
+    getRepositoryConsent,
+    setRepositoryConsent,
+} from './rag-functions/ragConfig.js';
+
 const INDENT = '    ';
 const IS_DEVELOPMENT = process.env.NODE_ENV !== 'production';
 const MAX_SPAM_MESSAGES = 1000;
@@ -184,6 +190,8 @@ const App = () => {
     const [status, setStatus] = useState('');
     const [codeLanguage, setCodeLanguage] = useState('text');
     const [channelLoadState, setChannelLoadState] = useState('loading');
+    const [pendingRepository, setPendingRepository] = useState(null);
+    const consentSaving = useRef(false);
     const [messageScrollOffset, setMessageScrollOffset] = useState(0);
     const lastCursor = useRef(null);
     const { exit } = useApp();
@@ -304,6 +312,39 @@ s.on('messages:replay', (messages) => {
                 setEditor(createEditorState(''));
                 setStatus('Switched to Text Mode');
                 break;
+            case '/rag': {
+    (async () => {
+        try {
+            const repository = await detectRepository();
+            const fullName = repository.fullName;
+
+            const consent = await getRepositoryConsent(fullName);
+
+            if (consent === undefined) {
+                setPendingRepository(fullName);
+                setStatus('');
+                return;
+            }
+
+            if (consent === true) {
+                setStatus(
+                    `Local sync consent already granted for ${fullName}.`
+                );
+                return;
+            }
+
+            if (consent === false) {
+                setStatus(
+                    `Local sync declined for ${fullName}. Committed-code RAG remains available.`
+                );
+            }
+        } catch (error) {
+            setStatus(`RAG Error: ${error.message}`);
+        }
+    })();
+
+    break;
+}
             default:
                 setStatus(`Unknown command: ${cmd}`);
         }
@@ -371,6 +412,45 @@ s.on('messages:replay', (messages) => {
             exit();
             return;
         }
+            // Handle repository consent before normal editor input
+    if (pendingRepository) {
+        if (consentSaving.current) return;
+
+        const choice = input.toLowerCase();
+
+        if (choice !== 'y' && choice !== 'n') {
+            return;
+        }
+
+        consentSaving.current = true;
+
+        const consent = choice === 'y';
+        const repository = pendingRepository;
+
+        (async () => {
+            try {
+                await setRepositoryConsent(repository, consent);
+
+                setPendingRepository(null);
+
+                if (consent) {
+                    setStatus(
+                        `Local sync consent saved for ${repository}.`
+                    );
+                } else {
+                    setStatus(
+                        `Local sync declined for ${repository}. Committed-code RAG remains available.`
+                    );
+                }
+            } catch (error) {
+                setStatus(`Could not save consent: ${error.message}`);
+            } finally {
+                consentSaving.current = false;
+            }
+        })();
+
+        return;
+    }
 
         if ((key.ctrl && key.upArrow) || (key.alt && key.upArrow) || key.pageUp) {
             setMessageScrollOffset((current) => Math.min(
@@ -597,6 +677,37 @@ s.on('messages:replay', (messages) => {
                 {mode === 'code' && ` (${codeLanguage})`}
             </Text>
             {status && <Text color="green">{status}</Text>}
+            {pendingRepository && (
+    <Box
+        borderStyle="round"
+        borderColor="yellow"
+        paddingX={2}
+        paddingY={1}
+        flexDirection="column"
+    >
+        <Text bold color="yellow">
+            Walkie Talkie — RAG Mode
+        </Text>
+
+        <Text>
+            Repository: <Text color="cyan">{pendingRepository}</Text>
+        </Text>
+
+        <Text>
+            RAG can include your uncommitted local changes.
+            This watches this folder and syncs changes to your
+            private overlay. Allow?
+        </Text>
+
+        <Text color="green">
+            Y — Enable local sync
+        </Text>
+
+        <Text color="yellow">
+            N — Committed code only
+        </Text>
+    </Box>
+)}
 
             <Box flexDirection="column" height={messageViewportHeight} flexShrink={1} paddingX={1} overflowY="hidden">
                 {visibleMessages.map(({ message: msg, index }) => (

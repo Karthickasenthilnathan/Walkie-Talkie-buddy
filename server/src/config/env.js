@@ -5,6 +5,7 @@ const required = [
   'GITHUB_CLIENT_SECRET',
   'JWT_SECRET',
   'CLIENT_URL',
+  'RAG_INTERNAL_SERVICE_TOKEN',
 ];
 
 required.forEach((key) => {
@@ -23,3 +24,4 @@ export const clientUrl = process.env.CLIENT_URL;
 
 export const messageCacheLimit = Number(process.env.messageCacheLimit) || 100
 export const messageCacheTtlSeconds = Number(process.env.messageCacheTtlSeconds) || 86400
+export const ragInternalServiceToken = process.env.RAG_INTERNAL_SERVICE_TOKEN;
