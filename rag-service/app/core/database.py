@@ -1,8 +1,10 @@
-from sqlalchemy import create_engine
+
+from uuid import UUID
+
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
-from app.models.base import Base
 
 
 engine = create_engine(
@@ -23,3 +25,16 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def set_user_context(db, user_id: UUID):
+    db.execute(
+        text("""
+            SELECT set_config(
+                'app.current_user_id',
+                :user_id,
+                true
+            )
+        """),
+        {"user_id": str(user_id)}
+    )

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import React, { useEffect, useMemo, useState,useRef } from 'react';
-import { render, Box, Text, useInput, useApp } from 'ink';
+import { render, Box, Text, useInput, useApp, useWindowSize } from 'ink';
 
 import { clearToken, getToken, startAuthFlow } from './services/auth.js';
 import { connectSocket } from './services/socket.js';
@@ -11,22 +11,108 @@ import {
     getRepositoryConsent,
     setRepositoryConsent,
 } from './rag-functions/ragConfig.js';
+import axios from 'axios';
+import os from 'node:os';
+import {
+    getDeviceCredentials,
+    saveDeviceCredentials,
+} from './rag-functions/deviceConfig.js';
+import { startWatcher } from './rag-functions/watcher.js';
+import { createChangeSyncManager } from './rag-functions/changeSync.js';
 
 const INDENT = '    ';
 const IS_DEVELOPMENT = process.env.NODE_ENV !== 'production';
 const MAX_SPAM_MESSAGES = 1000;
+const SERVER_URL = process.env.SERVER_URL || 'http://localhost:3000';
+// Ink owns the terminal while this app is mounted. Console output would write
+// into its screen buffer and cause redraw/cursor artifacts.
+const debug = () => {};
 
 const getMessageKey = (message, index) =>
     message.id ?? message.seq ?? `${message.created_at}-${message.username}-${index}`;
 
-const estimateMessageRows = (message, contentWidth) => {
-    const content = String(message.content ?? '');
-    const lines = content.split('\n');
-    const contentRows = lines.reduce(
-        (total, line) => total + Math.max(1, Math.ceil(line.length / contentWidth)),
-        0,
-    );
-    return 1 + contentRows;
+// The terminal renderer receives plain text from this formatter, so wrapping
+// and the row estimate use the same visible characters (no Markdown/ANSI codes).
+const visibleWidth = (value) => [...String(value)].reduce((width, char) => {
+    const code = char.codePointAt(0);
+    return width + (code >= 0x1100 && (
+        code <= 0x115f || code === 0x2329 || code === 0x232a ||
+        (code >= 0x2e80 && code <= 0xa4cf) ||
+        (code >= 0xac00 && code <= 0xd7a3) ||
+        (code >= 0xf900 && code <= 0xfaff) ||
+        (code >= 0xfe10 && code <= 0xfe6f) ||
+        (code >= 0xff00 && code <= 0xff60) ||
+        (code >= 0x1f300 && code <= 0x1faff)
+    ) ? 2 : 1);
+}, 0);
+
+const formatMessage = (value, width) => {
+    const source = String(value ?? '')
+        .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+        .replace(/\r\n?/g, '\n');
+    const output = [];
+    let inCode = false;
+    for (const sourceLine of source.split('\n')) {
+        if (/^\s*```/.test(sourceLine)) { inCode = !inCode; continue; }
+        let line = sourceLine;
+        let prefix = '';
+        if (!inCode) {
+            const list = line.match(/^(\s*)(?:([-+*])\s+|(\d+[.)])\s+)(.*)$/);
+            if (list) {
+                const marker = list[2] ? '• ' : `${list[3]} `;
+                prefix = `${list[1]}${marker}`;
+                line = list[4];
+            } else {
+                line = line.replace(/^\s{0,3}#{1,6}\s+/, '');
+                line = line.replace(/^\s*>\s?/, '│ ');
+            }
+            line = line.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+                .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1 ($2)')
+                .replace(/(`+)(.*?)\1/g, '$2')
+                .replace(/(\*\*|__)(.*?)\1/g, '$2')
+                .replace(/([*_~])(.*?)\1/g, '$2');
+        } else {
+            prefix = '  ';
+        }
+        const continuation = ' '.repeat(visibleWidth(prefix));
+        const firstWidth = Math.max(1, width - visibleWidth(prefix));
+        const restWidth = Math.max(1, width - visibleWidth(continuation));
+        const words = line.trim().split(/\s+/).filter(Boolean).flatMap((word) => {
+            if (visibleWidth(word) <= Math.max(firstWidth, restWidth)) return [word];
+            const pieces = [];
+            let piece = '';
+            let pieceWidth = 0;
+            for (const char of word) {
+                const charWidth = visibleWidth(char);
+                if (pieceWidth && pieceWidth + charWidth > Math.max(firstWidth, restWidth)) {
+                    pieces.push(piece);
+                    piece = '';
+                    pieceWidth = 0;
+                }
+                piece += char;
+                pieceWidth += charWidth;
+            }
+            if (piece) pieces.push(piece);
+            return pieces;
+        });
+        let current = prefix;
+        let capacity = firstWidth;
+        let used = 0;
+        for (const word of words) {
+            const wordWidth = visibleWidth(word);
+            if (used && used + 1 + wordWidth > capacity) {
+                output.push(current);
+                current = continuation;
+                capacity = restWidth;
+                used = 0;
+            }
+            if (used) { current += ' '; used += 1; }
+            current += word;
+            used += wordWidth;
+        }
+        output.push(current);
+    }
+    return output;
 };
 
 const tokenizeCodeLine = (line) => {
@@ -180,6 +266,7 @@ const findMatchingBracket = (text, startIndex) => {
 };
 
 const App = () => {
+    const { columns, rows } = useWindowSize();
     const [token, setToken] = useState(getToken());
     const [socket, setSocket] = useState(null);
     const [messages, setMessages] = useState([]);
@@ -192,10 +279,154 @@ const App = () => {
     const [channelLoadState, setChannelLoadState] = useState('loading');
     const [pendingRepository, setPendingRepository] = useState(null);
     const consentSaving = useRef(false);
+    const watcherRef = useRef(null);
+    const syncManagerRef = useRef(null);
+    const activeRepositoryRef = useRef(null);
     const [messageScrollOffset, setMessageScrollOffset] = useState(0);
     const lastCursor = useRef(null);
     const { exit } = useApp();
     
+const startLocalWatcher = async (repository, credentials) => {
+    if (
+    !credentials?.deviceToken ||
+    !credentials?.repositoryId
+) {
+    throw new Error(
+        'Device credentials are incomplete. Repository registration needs to be refreshed.'
+    );
+}
+    debug('[DEBUG] Starting local watcher...', repository);
+
+    const repoPath = repository.root;
+    const fullName = repository.fullName;
+
+    debug('[DEBUG] Root path:', repoPath);
+
+    // Keep the rest of your implementation here.
+
+    if (!repoPath || !fullName) {
+        throw new Error('Repository path or identity is missing.');
+    }
+    //
+
+    // Avoid starting duplicate watchers.
+    debug('[DEBUG] Active repository:', activeRepositoryRef.current);
+    debug('[DEBUG] Existing watcher:', !!watcherRef.current);
+    debug('[DEBUG] Creating change sync manager...');
+    if (
+        activeRepositoryRef.current === fullName &&
+        watcherRef.current
+    ) {
+        setStatus(`Watcher already running for ${fullName}.`);
+        return;
+    }
+
+    // Stop a previous repository watcher, if any.
+    await stopLocalWatcher();
+
+  
+   //
+   debug('[DEBUG] Creating change sync manager...');
+
+let manager;
+
+try {
+    
+manager = await createChangeSyncManager(
+    repoPath,
+    async (event) => {
+        debug('[RAG Sync] Sending local change:', event);
+
+        try {
+            const response = await axios.post(
+                `${SERVER_URL}/api/rag/sync/local-change`,
+                {
+                    repositoryId: credentials.repositoryId,
+                    deviceToken: credentials.deviceToken,
+                    event,
+                },
+                {
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                        'Content-Type': 'application/json',
+                    },
+                }
+            );
+
+            debug(
+                '[RAG Sync] Server accepted event:',
+                response.data
+            );
+
+            return response.data;
+
+        } catch (error) {
+            debug(
+                '[RAG Sync] Delivery failed:',
+                error.response?.data || error.message
+            );
+
+            throw error;
+        }
+    }
+);
+debug('[DEBUG] Change sync manager created');
+manager.startWorker();
+
+debug('[RAG Sync] Retry worker started.');
+
+    
+
+} catch (error) {
+    debug('[DEBUG] Manager creation failed:', error);
+    throw error;
+}
+
+    let watcher;
+
+try {
+    watcher = startWatcher(
+        repoPath,
+        (event) => {
+            debug('[DEBUG] Filesystem event:', event);
+            manager.schedule(event);
+        }
+    );
+
+    debug('[DEBUG] Chokidar watcher created');
+
+} catch (error) {
+    debug('[DEBUG] Watcher creation failed:', error);
+    await manager.close();
+    throw error;
+}
+
+    syncManagerRef.current = manager;
+    watcherRef.current = watcher;
+    activeRepositoryRef.current = fullName;
+
+    setStatus(`Local watcher started for ${fullName}.`);
+};
+
+const stopLocalWatcher = async () => {
+    const watcher = watcherRef.current;
+    const manager = syncManagerRef.current;
+
+    // Clear references first to prevent duplicate shutdowns.
+    watcherRef.current = null;
+    syncManagerRef.current = null;
+    activeRepositoryRef.current = null;
+
+    if (watcher) {
+        await watcher.close();
+    }
+
+    if (manager) {
+        await manager.flush();
+        await manager.close();
+    }
+};
+
 
     useEffect(() => {
         if (!token) {
@@ -286,12 +517,15 @@ s.on('messages:replay', (messages) => {
 });
 
         return () => {
-            channelRetryTimers.forEach(clearTimeout);
-            s.disconnect();
-        };
+    channelRetryTimers.forEach(clearTimeout);
+
+    void stopLocalWatcher();
+
+    s.disconnect();
+};
     }, [token]);
 
-    const handleCommand = (value) => {
+    const handleCommand = async (value) => {
         const [cmd, ...args] = value.trim().split(/\s+/);
         switch (cmd.toLowerCase()) {
             case '/code':
@@ -312,7 +546,99 @@ s.on('messages:replay', (messages) => {
                 setEditor(createEditorState(''));
                 setStatus('Switched to Text Mode');
                 break;
-            case '/rag': {
+
+case '/ask': {
+    const question = args.join(' ').trim();
+
+    if (!question) {
+        setStatus('Usage: /ask <your question>');
+        break;
+    }
+
+    if (!token) {
+        setStatus('Please log in before querying a repository.');
+        break;
+    }
+
+    try {
+        setStatus('Searching your repository...');
+
+        // Identify the GitHub repository.
+        const repository = await detectRepository();
+
+        if (!repository?.fullName) {
+            throw new Error(
+                'Could not identify a GitHub repository. Run this command inside a Git repository.'
+            );
+        }
+
+        // Send the query through the authenticated Node API.
+        // No device credentials or local sync are required.
+        const response = await axios.post(
+            `${SERVER_URL}/api/rag/query`,
+            {
+                fullName: repository.fullName,
+                question,
+            },
+            {
+                headers: {
+                    Authorization: `Bearer ${token}`,
+                    'Content-Type': 'application/json',
+                },
+            }
+        );
+
+        const data = response.data;
+
+        const sourceText = Array.isArray(data.sources) && data.sources.length > 0
+            ? data.sources.map((source) =>
+                `- ${source.path} (lines ${source.start_line}-${source.end_line}, ${source.scope})`
+            ).join('\n')
+            : 'No source files returned.';
+
+        const content = `${data.answer}\n\nSources:\n${sourceText}`;
+
+        // Display the RAG response locally in the existing chat UI.
+        // Do NOT emit message:send through Socket.IO.
+        setMessages((previous) => [
+            ...previous,
+            {
+                id: `rag-${Date.now()}`,
+                username: 'Walkie Talkie',
+                created_at: new Date().toISOString(),
+                type: 'text',
+                content,
+            },
+        ].slice(-100));
+
+        setStatus(`RAG response received for ${repository.fullName}.`);
+
+    } catch (error) {
+        debug(
+            '[RAG Query] Failed:',
+            error.response?.data || error.message
+        );
+
+        setStatus(
+            error.response?.data?.error ||
+            error.response?.data?.detail ||
+            error.message ||
+            'Repository query failed.'
+        );
+    }
+
+    break;
+}
+
+            
+case '/rag': {
+    // Handle watcher shutdown first.
+    if (args[0]?.toLowerCase() === 'off') {
+        await stopLocalWatcher();
+        setStatus('Local repository watching stopped.');
+        break;
+    }
+
     (async () => {
         try {
             const repository = await detectRepository();
@@ -326,13 +652,27 @@ s.on('messages:replay', (messages) => {
                 return;
             }
 
-            if (consent === true) {
-                setStatus(
-                    `Local sync consent already granted for ${fullName}.`
-                );
-                return;
-            }
+           if (consent === true) {
+    debug('[DEBUG] Consent granted');
 
+    const credentials = await getDeviceCredentials(fullName);
+
+    debug('[DEBUG] Device credentials:', !!credentials);
+
+    if (!credentials) {
+        setPendingRepository(fullName);
+        setStatus('Device registration is required. Press Y to continue.');
+        return;
+    }
+
+    debug('[DEBUG] Starting watcher now');
+
+    await startLocalWatcher(repository, credentials);
+    
+
+    setStatus(`Local sync active for ${fullName}.`);
+    return;
+}
             if (consent === false) {
                 setStatus(
                     `Local sync declined for ${fullName}. Committed-code RAG remains available.`
@@ -345,13 +685,14 @@ s.on('messages:replay', (messages) => {
 
     break;
 }
+
             default:
                 setStatus(`Unknown command: ${cmd}`);
         }
         setTimeout(() => setStatus(''), 2000);
     };
 
-    const sendMessage = (value) => {
+    const sendMessage = async (value) => {
         const rawValue = value;
         const trimmed = rawValue.trim();
         if (!trimmed) return;
@@ -383,10 +724,10 @@ s.on('messages:replay', (messages) => {
         }
 
         if (trimmed.startsWith('/')) {
-            handleCommand(trimmed);
-            setEditor(createEditorState(''));
-            return;
-        }
+    await handleCommand(trimmed);
+    setEditor(createEditorState(''));
+    return;
+}
 
         const payload = {
             channelId: currentChannel.id,
@@ -413,50 +754,98 @@ s.on('messages:replay', (messages) => {
             return;
         }
             // Handle repository consent before normal editor input
-    if (pendingRepository) {
-        if (consentSaving.current) return;
+    
+if (pendingRepository) {
+    if (consentSaving.current) return;
 
-        const choice = input.toLowerCase();
+    const choice = input.toLowerCase();
 
-        if (choice !== 'y' && choice !== 'n') {
-            return;
-        }
-
-        consentSaving.current = true;
-
-        const consent = choice === 'y';
-        const repository = pendingRepository;
-
-        (async () => {
-            try {
-                await setRepositoryConsent(repository, consent);
-
-                setPendingRepository(null);
-
-                if (consent) {
-                    setStatus(
-                        `Local sync consent saved for ${repository}.`
-                    );
-                } else {
-                    setStatus(
-                        `Local sync declined for ${repository}. Committed-code RAG remains available.`
-                    );
-                }
-            } catch (error) {
-                setStatus(`Could not save consent: ${error.message}`);
-            } finally {
-                consentSaving.current = false;
-            }
-        })();
-
+    if (choice !== 'y' && choice !== 'n') {
         return;
     }
 
+    consentSaving.current = true;
+
+    const consent = choice === 'y';
+    const repository = pendingRepository;
+
+    (async () => {
+        try {
+            // Save the user's consent decision.
+            await setRepositoryConsent(repository, consent);
+
+            if (consent) {
+                // Reuse credentials if this repository is already registered.
+                let credentials = await getDeviceCredentials(repository);
+
+                
+if (!credentials) {
+    if (!token) {
+        throw new Error('You must be logged in to register a device.');
+    }
+
+    // Register the device through the authenticated Node API.
+    const response = await axios.post(
+        `${SERVER_URL}/api/rag/devices/register`,
+        {
+            fullName: repository,
+            deviceName: `${os.hostname()} (${os.platform()})`,
+        },
+        {
+            headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+            },
+        }
+    );
+
+    credentials = {
+    deviceId: response.data.device_id,
+    deviceToken: response.data.device_token,
+    repositoryId: response.data.repository_id,
+};
+
+    // Persist device credentials locally.
+    await saveDeviceCredentials(repository, credentials);
+}
+
+// Start watcher for both new and previously registered devices.
+const registeredRepository = await detectRepository();
+
+if (registeredRepository.fullName !== repository) {
+    throw new Error('Repository identity changed during registration.');
+}
+
+await startLocalWatcher(registeredRepository, credentials);
+
+setStatus(`Local sync active for ${repository}.`);
+
+            } else {
+                setStatus(
+                    `Local sync declined for ${repository}. Committed-code RAG remains available.`
+                );
+            }
+        
+            setPendingRepository(null);
+
+        } catch (error) {
+            setStatus(
+                `RAG registration failed: ${
+                    error.response?.data?.error ||
+                    error.message
+                }`
+            );
+        } finally {
+            consentSaving.current = false;
+        }
+    })();
+
+    return;
+}
+
+
         if ((key.ctrl && key.upArrow) || (key.alt && key.upArrow) || key.pageUp) {
-            setMessageScrollOffset((current) => Math.min(
-                Math.max(0, messages.length - 1),
-                current + Math.max(1, Math.floor(messageViewportHeight / 2)),
-            ));
+            setMessageScrollOffset((current) => current + Math.max(1, Math.floor(messageViewportHeight / 2)));
             return;
         }
 
@@ -642,29 +1031,41 @@ s.on('messages:replay', (messages) => {
         );
     };
 
+    const terminalRows = rows || 24;
+    const terminalColumns = columns || 80;
     const editorBoxHeight = mode === 'code'
-        ? Math.max(4, Math.min(12, process.stdout.rows ? process.stdout.rows - 12 : 8))
+        ? Math.max(2, Math.min(12, terminalRows - 12))
         : 1;
-    const terminalRows = process.stdout.rows || 24;
-    const terminalColumns = process.stdout.columns || 80;
-    const messageViewportHeight = Math.max(
-        1,
-        terminalRows - editorBoxHeight - 7 - (status ? 1 : 0) - (editor.lines.some((line) => line.length > 0) ? 1 : 0),
+    const promptHeight = editorBoxHeight + 5 + (!currentChannel && channelLoadState !== 'loading' ? 1 : 0);
+    const extraRows = (status ? 1 : 0) + (editor.lines.some((line) => line.length > 0) ? 1 : 0) +
+        (mode === 'code' && codePreview?.bracketIndex !== null ? 1 : 0) + (pendingRepository ? 8 : 0);
+    const messageViewportHeight = Math.max(1, terminalRows - 4 - promptHeight - extraRows);
+    const messageWidth = Math.max(1, terminalColumns - 6);
+    const messageRows = messages.flatMap((message, index) => {
+        const time = new Date(message.created_at).toLocaleTimeString();
+        const contentWidth = Math.max(1, messageWidth - 2);
+        const contentLines = message.type === 'code_snippet'
+            ? [`[${message.language || 'text'}]`, ...String(message.content).split('\n').map((line) => `  ${line}`)]
+            : formatMessage(message.content, contentWidth);
+        return [
+            { key: `${getMessageKey(message, index)}-header`, text: `${message.username}  ${time}`, header: true },
+            ...contentLines.map((text, lineIndex) => ({
+                key: `${getMessageKey(message, index)}-body-${lineIndex}`,
+                text: `  ${text}`,
+                code: message.type === 'code_snippet',
+            })),
+        ];
+    });
+    const maxMessageScrollOffset = Math.max(0, messageRows.length - messageViewportHeight);
+    const safeScrollOffset = Math.min(messageScrollOffset, maxMessageScrollOffset);
+    const messageEndIndex = messageRows.length - safeScrollOffset;
+    const visibleMessageRows = messageRows.slice(
+        Math.max(0, messageEndIndex - messageViewportHeight),
+        messageEndIndex,
     );
-    const messageWidth = Math.max(20, terminalColumns - 4);
-    const visibleMessages = [];
-    let usedMessageRows = 0;
-    const safeScrollOffset = Math.min(messageScrollOffset, Math.max(0, messages.length - 1));
-    const messageEndIndex = messages.length - safeScrollOffset;
-    for (let index = messageEndIndex - 1; index >= 0; index -= 1) {
-        const messageRows = estimateMessageRows(messages[index], messageWidth);
-        if (visibleMessages.length > 0 && usedMessageRows + messageRows > messageViewportHeight) break;
-        visibleMessages.unshift({ message: messages[index], index });
-        usedMessageRows += messageRows;
-    }
 
     return (
-        <Box flexDirection="column" height={process.stdout.rows}>
+        <Box flexDirection="column" height={terminalRows}>
             <Box borderStyle="single" paddingX={1}>
                 <Text bold color="green">
                     ⬡ terminal-chat
@@ -710,42 +1111,14 @@ s.on('messages:replay', (messages) => {
 )}
 
             <Box flexDirection="column" height={messageViewportHeight} flexShrink={1} paddingX={1} overflowY="hidden">
-                {visibleMessages.map(({ message: msg, index }) => (
-                    <Box key={getMessageKey(msg, index)} flexDirection="column">
-                        <Box>
-                            <Text color="cyan" bold>
-                                {msg.username}
-                            </Text>
-                            <Text dimColor>
-                                {'  '}
-                                {new Date(msg.created_at).toLocaleTimeString()}
-                            </Text>
-                        </Box>
-                        <Box paddingLeft={2} width={messageWidth}>
-                            {msg.type === 'code_snippet' ? (
-                                <Box flexDirection="column">
-                                    <Text color="yellow" bold>
-                                        [{msg.language || 'text'}]
-                                    </Text>
-                                    <Box borderStyle="round" borderColor="yellow" paddingX={1} flexDirection="column">
-                                        {String(msg.content)
-                                            .split('\n')
-                                            .map((line, index) => (
-                                                <Text key={`${msg.id}-code-${index}`} color="yellow">
-                                                    {line === '' ? ' ' : line}
-                                                </Text>
-                                            ))}
-                                    </Box>
-                                </Box>
-                            ) : (
-                                <Text wrap="wrap">{String(msg.content ?? '')}</Text>
-                            )}
-                        </Box>
-                    </Box>
+                {visibleMessageRows.map((row) => (
+                    <Text key={row.key} color={row.header ? 'cyan' : row.code ? 'yellow' : undefined} bold={row.header} dimColor={row.header} wrap="truncate">
+                        {row.text}
+                    </Text>
                 ))}
             </Box>
 
-            <Box borderStyle="single" paddingX={1} flexDirection="column">
+            <Box borderStyle="single" paddingX={1} paddingY={1} flexDirection="column">
                 {!currentChannel && channelLoadState !== 'loading' && (
                     <Text color="red">No channel selected — press R to retry or Ctrl+C to exit.</Text>
                 )}

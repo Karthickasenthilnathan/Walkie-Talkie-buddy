@@ -1,3 +1,4 @@
+const quietLog = () => {};
 import fs from 'fs';
 import path from 'path';
 import http from 'http';
@@ -10,7 +11,8 @@ const TOKEN_PATH =
         '.terminal-chat-token'
     );
 
-const SERVER_URL = process.env.SERVER_URL || 'http://localhost:3000';
+
+export const SERVER_URL = process.env.SERVER_URL || 'http://localhost:3000';
 
 export const getToken = () => {
     try {
@@ -38,10 +40,10 @@ export const startAuthFlow = () =>
             const url = new URL(req.url, 'http://localhost:9876');
             const token = url.searchParams.get('token');
 
-            console.error(`[auth] callback hit: ${url.pathname}${url.search}`);
+            quietLog(`[auth] callback hit: ${url.pathname}${url.search}`);
 
             if (token) {
-                console.error('[auth] token received, saving and resolving');
+                quietLog('[auth] token received, saving and resolving');
                 saveToken(token);
 
                 res.end(
@@ -57,9 +59,9 @@ export const startAuthFlow = () =>
 
         server.listen(9876);
 
-        console.error(`[auth] opening ${SERVER_URL}/auth/github`);
+        quietLog(`[auth] opening ${SERVER_URL}/auth/github`);
 
         open(`${SERVER_URL}/auth/github`).catch((err) => {
-            console.error('[auth] failed to open browser:', err);
+            quietLog('[auth] failed to open browser:', err);
         });
     });

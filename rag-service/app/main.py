@@ -8,3 +8,4 @@ app = FastAPI(title=settings.APP_NAME)
 
 app.include_router(health_router)
 app.include_router(internal_router, prefix="/internal")
+#app.include_router(intern)
